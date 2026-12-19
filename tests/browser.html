@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kiểm thử giao diện Weather & Air</title>
+<style>
+  body{margin:0;padding:18px;background:#e7ebf2;color:#172338;font:14px system-ui,sans-serif}
+  h1{font-size:20px;margin:0 0 8px}p{margin:0 0 12px}label{display:inline-flex;gap:8px;align-items:center;margin-right:10px}
+  select,button{font:inherit;min-height:44px;border:1px solid #aab8d1;border-radius:6px;background:white;padding:8px 12px;cursor:pointer}
+  button:hover{background:#eef3fb}
+  #controls{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-bottom:12px}
+  #result{display:block;padding:10px 12px;margin-bottom:12px;background:#fff;border:1px solid #c6d2e4;border-radius:8px;line-height:1.5;white-space:pre-line}
+  iframe{border:1px solid #aab8d1;display:block;background:white;height:900px;max-width:none}#frame-wrap{overflow:auto;max-width:100%}
+</style>
+<h1>Kiểm thử giao diện &amp; hệ thống thông báo</h1>
+<p>Dữ liệu giả lập chỉ dùng tại trang này (không phụ thuộc mạng Internet thật). Ứng dụng chính luôn dùng API thật.</p>
+<div id="controls">
+  <label>Kịch bản
+    <select id="scenario">
+      <option value="normal">Bình thường</option>
+      <option value="offline">1. Mất mạng khi chưa có cache</option>
+      <option value="offline-cache">2. Mất mạng khi đã có cache</option>
+      <option value="online-api-error">3. API lỗi khi navigator.onLine = true</option>
+      <option value="timeout">4. Timeout (chờ 12 giây)</option>
+      <option value="rate-limit">5. HTTP 429 (Retry-After)</option>
+      <option value="reconnect-success">6. Mạng trở lại và tải thành công</option>
+      <option value="reconnect-error">7. Mạng trở lại nhưng API vẫn lỗi</option>
+      <option value="sound-off">8. Âm thanh bị tắt</option>
+      <option value="sound-on">9. Âm thanh bật + thao tác người dùng</option>
+      <option value="assertive-sr">10. Cảnh báo assertive cho screen reader</option>
+      <option value="no-duplicate">11. Không phát lặp thông báo</option>
+      <option value="race">12. AbortError khi đổi thành phố nhanh</option>
+      <option value="air-error">AQI lỗi 503 (giữ thời tiết)</option>
+      <option value="weather-error">Thời tiết lỗi 503</option>
+      <option value="invalid-json">JSON không hợp lệ</option>
+      <option value="missing">Thiếu số liệu</option>
+      <option value="night">Ban đêm</option>
+      <option value="snow">Tuyết rơi</option>
+      <option value="sun">Nắng</option>
+    </select>
+  </label>
+  <label>Chiều rộng
+    <select id="width">
+      <option value="1440">1440 px</option>
+      <option value="1024">1024 px</option>
+      <option value="768">768 px</option>
+      <option value="390">390 px</option>
+      <option value="320">320 px</option>
+    </select>
+  </label>
+  <button id="run" type="button">Chạy kịch bản</button>
+  <button id="go-offline" type="button">Giả lập mất mạng</button>
+  <button id="go-online" type="button">Giả lập có mạng lại</button>
+  <button id="trigger-race" type="button">Thử đổi thành phố nhanh</button>
+  <button id="inspect" type="button">Kiểm tra bố cục &amp; thông báo</button>
+</div>
+<output id="result" aria-live="polite">Chọn kịch bản rồi kiểm tra thông báo, ARIA, âm thanh, biểu đồ và forecast.</output>
+<div id="frame-wrap"><iframe id="preview" title="Ứng dụng với dữ liệu kiểm thử"></iframe></div>
+<script type="module">
+  import { weatherFixture, airFixture, location } from './fixtures.js';
+  import { normalizeWeather, normalizeAir } from '../js/model.js';
+
+  const frame = document.getElementById('preview');
+  const resultEl = document.getElementById('result');
+  const originalHTML = await (await fetch('../index.html')).text();
+
+  // Hàm được tiêm vào iframe để giả lập storage, mạng và AudioContext hoàn toàn ngoại tuyến
+  function installMocks(weather, air, scenario, place, cachedBundle) {
+    const memory = new Map();
+    if (cachedBundle) {
+      memory.set('weather-air:cache:v1', JSON.stringify(cachedBundle));
+    }
+    if (scenario === 'sound-on' || scenario === 'no-duplicate') {
+      memory.set('weather-air:notification-settings:v1', JSON.stringify({ soundEnabled: true }));
+    } else if (scenario === 'sound-off') {
+      memory.set('weather-air:notification-settings:v1', JSON.stringify({ soundEnabled: false }));
+    }
+
+    const storage = {
+      getItem: key => (memory.has(key) ? memory.get(key) : null),
+      setItem: (key, value) => memory.set(key, String(value)),
+      removeItem: key => memory.delete(key),
+    };
+    Object.defineProperty(window, 'localStorage', { configurable: true, value: storage });
+
+    const startsOffline = ['offline', 'offline-cache', 'reconnect-success', 'reconnect-error', 'no-duplicate', 'assertive-sr'].includes(scenario);
+    const mockState = {
+      online: !startsOffline,
+      failApi: ['online-api-error', 'reconnect-error', 'weather-error'].includes(scenario),
+      soundPlays: 0,
+      soundEvents: [],
+      vibrateCalls: [],
+      abortCount: 0,
+      fetchCount: 0,
+      audioUnlocked: false,
+    };
+    window.__mockState = mockState;
+
+    Object.defineProperty(navigator, 'onLine', {
+      configurable: true,
+      get: () => mockState.online,
+    });
+    Object.defineProperty(navigator, 'vibrate', {
+      configurable: true,
+      value: pattern => { mockState.vibrateCalls.push(pattern); return true; },
+    });
+
+    // Giả lập Web Audio API để đếm số lần phát âm mà không phát tiếng khó chịu khi test tự động
+    class MockAudioContext {
+      constructor() {
+        this.state = mockState.audioUnlocked ? 'running' : 'suspended';
+        this.currentTime = 0;
+        this.destination = {};
+      }
+      async resume() {
+        mockState.audioUnlocked = true;
+        this.state = 'running';
+      }
+      createOscillator() {
+        const osc = {
+          type: 'sine',
+          frequency: { setValueAtTime: freq => { osc._freq = freq; } },
+          connect() {},
+          start: () => {
+            mockState.soundPlays += 1;
+            mockState.soundEvents.push({ type: osc.type, freq: osc._freq });
+          },
+          stop() {},
+        };
+        return osc;
+      }
+      createGain() {
+        return {
+          gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+          connect() {},
+        };
+      }
+    }
+    window.AudioContext = MockAudioContext;
+
+    window.fetch = (input, options = {}) => new Promise((resolve, reject) => {
+      mockState.fetchCount += 1;
+      const url = new URL(input);
+      const isAir = url.hostname.startsWith('air-');
+      const isGeo = url.hostname.startsWith('geocoding-');
+      const delay = scenario === 'race'
+        ? (Number(url.searchParams.get('latitude')) < 12 ? 1200 : 100)
+        : (scenario === 'timeout' ? 15000 : 120);
+
+      const timer = setTimeout(() => {
+        if (scenario === 'rate-limit') {
+          return resolve(new Response('{}', { status: 429, headers: { 'Retry-After': '60' } }));
+        }
+        if (scenario === 'online-api-error') {
+          return reject(new TypeError('Failed to fetch'));
+        }
+        if (mockState.failApi || (scenario === 'air-error' && isAir)) {
+          return resolve(new Response('{}', { status: 503 }));
+        }
+        if (scenario === 'invalid-json') {
+          return resolve(new Response('not-json'));
+        }
+        if (isGeo) {
+          const query = url.searchParams.get('name') || '';
+          return resolve(new Response(JSON.stringify({ results: query.includes('zzz') ? [] : [place] })));
+        }
+        resolve(new Response(JSON.stringify(isAir ? air : weather)));
+      }, delay);
+
+      const abort = () => {
+        clearTimeout(timer);
+        mockState.abortCount += 1;
+        reject(new DOMException('Aborted', 'AbortError'));
+      };
+      if (options.signal?.aborted) abort();
+      else options.signal?.addEventListener('abort', abort, { once: true });
+    });
+  }
+
+  function makeCachedBundle(weather, air) {
+    const normWeather = normalizeWeather(weather);
+    const normAir = normalizeAir(air, normWeather.current.time);
+    return { location, weather: normWeather, air: normAir, airError: null, fetchedAt: Date.now() - 10 * 60 * 1000 };
+  }
+
+  function run() {
+    const scenario = document.getElementById('scenario').value;
+    const weather = weatherFixture();
+    const air = airFixture();
+    if (scenario === 'night') weather.current.is_day = 0;
+    if (scenario === 'snow') weather.current.weather_code = 71;
+    if (scenario === 'sun') weather.current.weather_code = 0;
+    if (scenario === 'missing') {
+      weather.current.temperature_2m = null;
+      weather.current.relative_humidity_2m = null;
+      weather.hourly.temperature_2m.fill(null);
+    }
+
+    const needsCache = ['offline-cache', 'online-api-error', 'timeout', 'rate-limit', 'reconnect-success', 'reconnect-error', 'no-duplicate', 'assertive-sr', 'weather-error'].includes(scenario);
+    const cachedBundle = needsCache ? makeCachedBundle(weather, air) : null;
+
+    const base = new URL('../', window.location.href).href;
+    const setup = `(${installMocks.toString()})(${JSON.stringify(weather)},${JSON.stringify(air)},${JSON.stringify(scenario)},${JSON.stringify(location)},${JSON.stringify(cachedBundle)});`;
+    frame.style.width = document.getElementById('width').value + 'px';
+    frame.srcdoc = originalHTML.replace('<head>', `<head><base href="${base}"><script>${setup}<\/script>`);
+
+    const hint = scenario === 'timeout' ? ' (chờ ~12 giây để timeout thật kích hoạt)' : '';
+    resultEl.textContent = `Đang chạy kịch bản "${scenario}" · ${frame.style.width}${hint}`;
+  }
+
+  function setOnlineState(online) {
+    const win = frame.contentWindow;
+    if (!win?.__mockState) return;
+    win.__mockState.online = online;
+    win.dispatchEvent(new Event(online ? 'online' : 'offline'));
+    setTimeout(inspect, 260);
+  }
+
+  function triggerRace() {
+    const doc = frame.contentDocument;
+    if (!doc) return;
+    const buttons = doc.querySelectorAll('#quick-cities button');
+    if (buttons.length < 3) return;
+    buttons[1].click(); // TP. Hồ Chí Minh (phản hồi chậm 1200ms)
+    setTimeout(() => {
+      buttons[2].click(); // Đà Nẵng (phản hồi nhanh 100ms, sẽ hủy yêu cầu chậm)
+      setTimeout(inspect, 260);
+    }, 40);
+  }
+
+  function inspect() {
+    const doc = frame.contentDocument;
+    const win = frame.contentWindow;
+    if (!doc || !win) return;
+
+    const width = doc.documentElement.clientWidth;
+    const overflow = doc.documentElement.scrollWidth > width;
+    const cards = doc.querySelectorAll('.forecast-card').length;
+    const rows = doc.querySelectorAll('#hourly-table-body tr').length;
+    const notice = doc.getElementById('notice');
+    const noticeLabel = doc.getElementById('notice-label')?.textContent || '';
+    const noticeText = doc.getElementById('notice-text')?.textContent || '';
+    const retryHidden = doc.getElementById('retry-button')?.hidden;
+    const cacheBadgeHidden = doc.getElementById('cache-badge')?.hidden;
+    const connState = doc.getElementById('connection-status')?.dataset.state;
+    const connText = doc.getElementById('connection-status-text')?.textContent;
+    const soundState = doc.getElementById('sound-state-text')?.textContent;
+    const currentCity = doc.getElementById('current-heading')?.textContent;
+    const mock = win.__mockState || {};
+
+    resultEl.textContent = [
+      `Viewport ${win.innerWidth}px · Tràn ngang: ${overflow ? 'CÓ' : 'KHÔNG'} · Thành phố: ${currentCity} · Forecast: ${cards} ngày · Bảng: ${rows} giờ · Theme: ${doc.documentElement.dataset.weather}`,
+      `Kết nối: ${connText} (${connState}) · Nhãn "Bản đã lưu": ${cacheBadgeHidden ? 'ẨN' : 'HIỆN'} · Nút Thử lại: ${retryHidden ? 'ẨN' : 'HIỆN'}`,
+      `Notice: ${notice.hidden ? 'ẨN' : 'HIỆN'} · data-type="${notice.dataset.type}" · data-priority="${notice.dataset.priority}" · role="${notice.getAttribute('role')}" · aria-live="${notice.getAttribute('aria-live')}" · aria-atomic="${notice.getAttribute('aria-atomic')}"`,
+      `Nội dung: [${noticeLabel}] ${noticeText || '(trống)'}`,
+      `Âm thanh: ${soundState} · Số nốt đã phát: ${mock.soundPlays ?? 0} · Số lần rung: ${mock.vibrateCalls?.length ?? 0} · AbortCount: ${mock.abortCount ?? 0}`,
+    ].join('\n');
+  }
+
+  document.getElementById('run').addEventListener('click', run);
+  document.getElementById('go-offline').addEventListener('click', () => setOnlineState(false));
+  document.getElementById('go-online').addEventListener('click', () => setOnlineState(true));
+  document.getElementById('trigger-race').addEventListener('click', triggerRace);
+  document.getElementById('inspect').addEventListener('click', inspect);
+  document.getElementById('width').addEventListener('change', () => {
+    frame.style.width = document.getElementById('width').value + 'px';
+  });
+  run();
+</script>
+</html>
